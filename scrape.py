@@ -1,135 +1,159 @@
 import os
-import sys
+import time
+import random
+import hashlib
 from datetime import datetime
+from pathlib import Path
+
+import cloudscraper
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-import requests
 from supabase import create_client, Client
-import shutil
-import hashlib
 
+# ──────────────────────────────
 # Load environment variables
+# ──────────────────────────────
 load_dotenv()
-url: str = os.environ.get("SUPABASE_URL")
-key: str = os.environ.get("SUPABASE_KEY")
-email: str = os.environ.get("USERNAME")
-password: str = os.environ.get("PASSWORD")
-supabase: Client = create_client(url, key)
 
-def signupToDb():  # only need this if user account needs to be recreated for some reason
-    res = supabase.auth.sign_up({
-        "email": email,
-        "password": password,
-    })
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")  # Must be service role key!
 
-class Event:
-    def __init__(self, title, dateTime, venue, link, tags, dayOfWeek):
-        self.title = title
-        self.date_time = dateTime
-        self.venue = venue
-        self.link = link
-        self.tags = tags
-        self.dayOfWeek = dayOfWeek
+if not all([SUPABASE_URL, SUPABASE_KEY]):
+    raise EnvironmentError("Missing required Supabase environment variables.")
 
-def signInToDb():
-    supabase.auth.sign_in_with_password({
-        "email": email,
-        "password": password
-    })
+supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-def getHtml(link):
-    r = requests.get(link)
-    html = r.text
-    soup = BeautifulSoup(html, 'html.parser')
-    return soup
+# ──────────────────────────────
+# Scraper setup
+# ──────────────────────────────
+scraper = cloudscraper.create_scraper(
+    browser={"browser": "chrome", "platform": "windows", "mobile": False}
+)
 
-def get_day_of_week(date_str):
-    date_obj = datetime.fromisoformat(date_str)
-    return date_obj.strftime('%A')  # Get the full weekday name
+BASE_URL = "https://www.juilliard.edu"
+CALENDAR_PATH = "/stage-beyond/performance/calendar?start_date_from=09/01/23&start_date_thru="
 
-def generate_id(title, dateTime):
-    composite_key = f"{title}_{dateTime}"
-    return hashlib.md5(composite_key.encode()).hexdigest()
+# ──────────────────────────────
+# Utility functions
+# ──────────────────────────────
+def iso_day_of_week(iso_str: str) -> str:
+    if iso_str.endswith("Z"):
+        iso_str = iso_str[:-1] + "+00:00"
+    return datetime.fromisoformat(iso_str).strftime("%A")
 
-def create_tables():
-    # SQL command to create the Events table
-    create_events_table = """
-    CREATE TABLE IF NOT EXISTS Events (
-        id TEXT PRIMARY KEY,
-        title TEXT,
-        dateTime TEXT,
-        venue TEXT,
-        link TEXT,
-        tags TEXT,
-        dayOfWeek TEXT
-    );
-    """
+def make_event_id(title: str, iso_dt: str) -> str:
+    return hashlib.md5(f"{title}_{iso_dt}".encode()).hexdigest()
 
-    # SQL command to create the Last Updated table
-    create_last_updated_table = """
-    CREATE TABLE IF NOT EXISTS "Last Updated" (
-        id SERIAL PRIMARY KEY,
-        lastUpdated TIMESTAMP
-    );
-    """
+# ──────────────────────────────
+# Fetch HTML with retries for 429
+# ──────────────────────────────
+def fetch_html(url: str) -> BeautifulSoup:
+    max_attempts = 6
+    for attempt in range(max_attempts):
+        resp = scraper.get(url, timeout=30)
+        if resp.status_code == 429:
+            wait = 2 ** attempt + random.random() * 1.5
+            print(f"429 received, sleeping {wait:.1f}s …")
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        return BeautifulSoup(resp.text, "html.parser")
+    raise RuntimeError("Too many 429 responses, aborting.")
 
-    # Execute the SQL commands
-    supabase.rpc('sql', {"query": create_events_table})
-    supabase.rpc('sql', {"query": create_last_updated_table})
+# ──────────────────────────────
+# Core scraper logic
+# ──────────────────────────────
+def scrape_calendar() -> list[dict]:
+    events: list[dict] = []
+    next_suffix = ""
 
-def main():
-    signInToDb()
-    create_tables()  # Create tables if they don't exist
+    while True:
+        soup = fetch_html(f"{BASE_URL}{CALENDAR_PATH}{next_suffix}")
+        group_root = soup.select_one("ul.event-groups")
+        if not group_root:
+            Path("last_response.html").write_text(soup.prettify())
+            raise RuntimeError("Unable to locate event groups. Saved last_response.html")
 
-    # Delete all rows from tables before inserting new data
-    supabase.table('Events').delete().neq('id', 9999999999).execute()
-    supabase.table('Last Updated').delete().neq('id', 9999999999).execute()
+        for li in group_root.select("li.event-group ul.event-group-events > li.views-row.event"):
+            if "event-cta" in li.get("class", []):
+                continue
 
-    nextButtonExists = True
-    linkSuffix = ""
-    while nextButtonExists:  # Begin scraping!
-        soup = getHtml('https://www.juilliard.edu/stage-beyond/performance/calendar?start_date_from=09/01/23&start_date_thru=&' + linkSuffix)
-        eventsGroup = soup.find('ul', {'class': 'event-groups'})  # These are all the events
-        for eventGroup in eventsGroup.find_all('li', {'class': 'event-group'}):  # Events are grouped together by date
-            for event in eventGroup.find('ul', {'class': 'event-group-events'}).find_all('li'):
-                eventClasses = event.get('class')
-                if 'event-cta' in eventClasses:
-                    continue  # It's a CTA, skip!
+            title_el = li.select_one(".title-subtitle h3 span")
+            time_el = li.select_one("time")
+            if not (title_el and time_el):
+                continue
 
-                title_div = event.find('div', {'class': 'title-subtitle'})
-                title = title_div.find('span').text if title_div and title_div.find('span') else None
-                link = "https://juilliard.edu" + title_div.find('a')['href'].split('?')[0] if title_div and title_div.find('a') else None
-                venue_div = event.find('div', {'class': 'field--name-field-venue'})
-                venue = venue_div.text if venue_div else None
-                tags_div = event.find('div', {'class': 'field--name-field-event-tags'})
-                tags = ','.join([html.get_text() for html in tags_div.find_all('div', {'class': 'field__item'})]) if tags_div else None
-                time_element = event.find('time')
-                dateTime = time_element['datetime'] if time_element else None
-                dayOfWeek = get_day_of_week(dateTime) if dateTime else None
+            title = title_el.get_text(strip=True)
+            iso_dt = time_el["datetime"]
 
-                res = Event(title, dateTime, venue, link, tags, dayOfWeek)
-                event_id = generate_id(title, dateTime)
-                data = supabase.table('Events').insert({
-                    "id": event_id,
-                    "title": res.title,
-                    "dateTime": res.date_time,
-                    "venue": res.venue,
-                    "link": res.link,
-                    "tags": res.tags,
-                    "dayOfWeek": res.dayOfWeek
-                }).execute()
+            events.append({
+                "id": make_event_id(title, iso_dt),
+                "title": title,
+                "dateTime": iso_dt,
+                "venue": (li.select_one(".field--name-field-venue") or {}).get_text(strip=True),
+                "link": f"{BASE_URL}{li.select_one('.title-subtitle a')['href'].split('?')[0]}",
+                "tags": ",".join(
+                    tag.get_text(strip=True)
+                    for tag in li.select(".field--name-field-event-tags .field__item")
+                ),
+                "dayOfWeek": iso_day_of_week(iso_dt),
+            })
 
-                print(data)
-
-        loadMoreButton = soup.find('a', {'title': 'Load more results'})
-        if loadMoreButton:
-            print("\nLoading more events...")
-            linkSuffix = loadMoreButton['href']
+        load_more = soup.select_one("a[title='Load more results']")
+        if load_more:
+            next_suffix = load_more["href"]
+            delay = random.uniform(2.0, 5.0)
+            print(f"Sleeping for {delay:.1f}s to avoid 429 …")
+            time.sleep(delay)
         else:
-            nextButtonExists = False
-            print("Exiting now...")
-            os._exit(0)
+            break
 
+    return events
 
+# ──────────────────────────────
+# Database persistence
+# ──────────────────────────────
+def create_events_table():
+    supabase.rpc(
+        "sql",
+        {
+            "query": """
+            CREATE TABLE IF NOT EXISTS Events (
+                id        TEXT PRIMARY KEY,
+                title     TEXT,
+                dateTime  TIMESTAMP WITH TIME ZONE,
+                venue     TEXT,
+                link      TEXT,
+                tags      TEXT,
+                dayOfWeek TEXT
+            );
+            ALTER TABLE "Events" ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY IF NOT EXISTS "Allow service inserts"
+            ON "Events"
+            FOR INSERT
+            WITH CHECK (true);
+            """
+        }
+    )
+
+def clear_events():
+    supabase.rpc("sql", {"query": "TRUNCATE TABLE Events;"})
+
+def persist_events(events: list[dict]):
+    if not events:
+        print("No events to persist – exiting early.")
+        return
+    supabase.table("Events").upsert(events).execute()
+
+# ──────────────────────────────
+# Entrypoint
+# ──────────────────────────────
 if __name__ == "__main__":
-    main()
+    print("Scraping Juilliard calendar …")
+    create_events_table()
+    clear_events()
+
+    all_events = scrape_calendar()
+    print(f"Found {len(all_events)} events – uploading …")
+    persist_events(all_events)
+    print("✅ Done!")
