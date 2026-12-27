@@ -26,4 +26,3 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/juilcal-db-tests" --no-audit --no-fund @electric-sql/pglite@0.5.8
           node tests/test_migration.mjs "$RUNNER_TEMP/juilcal-db-tests/node_modules/@electric-sql/pglite/dist/index.js"
           node tests/test_refresh.mjs "$RUNNER_TEMP/juilcal-db-tests/node_modules/@electric-sql/pglite/dist/index.js"
-          node tests/test_occurrences.mjs "$RUNNER_TEMP/juilcal-db-tests/node_modules/@electric-sql/pglite/dist/index.js"

@@ -46,38 +46,6 @@ Apply `migrations/002_refresh.sql` once after migration 001 using the project ow
 
 Until migration 002 is installed the runner automatically uses the original function. It skips unchanged batches entirely and keeps the original physical-ID removal limit. Any changed batch still rewrites its entire date window with that function. Never split a rejected batch to get around the limit. Inspect the affected listings against the official source first.
 
-### Permanent performance links and calendar revisions
-
-[003_occurrences.sql](migrations/003_occurrences.sql) adds a read-only registry for permanent links, saved-event aliases and calendar feeds. It preserves the existing refresh command, RPC signature, result counts and hash-based `EventsV2` rows. It moves the original 002 writer into `juilcal_internal` and calls it within a single transaction from the public service-only RPC. The original writer holds the same advisory lock through the registry changes. Any failure rolls back the entire batch, including the refresh timestamp.
-
-| Public read | Meaning |
-|---|---|
-| `EventOccurrences` | One row per occurrence with the last confirmed event fields, `publicId` UUID, immutable `initialId` hash, current hash `id`, `sourceNumber`, `previousStartDate`, `status`, zero-based `revision` and material `updatedAt`. |
-| `EventAliases` | Lookup from any observed hash `id` since backfill to its permanent `publicId`. Earlier aliases cannot be inferred. |
-
-Match by source number and exact UTC instant first. A retime requires one prior occurrence and one current occurrence globally, with both inside the validated window. Repeated shows get distinct identities. A slug edit changes the hash and preserves both aliases. The statuses are `scheduled`, `rescheduled`, `canceled` and `unconfirmed`. A disappearance leaves a recoverable unconfirmed record. Only a source cancellation marks it canceled. Exclude uncertain listings from active recommendations. A replay with no changes keeps all revisions, aliases and content timestamps.
-
-The owner-only `juilcal_internal.occurrence_changes` records before and after values for each revision. It does not send notifications. A future delivery worker must verify the committed batch and suppress unconfirmed disappearances, backfills and duplicate revisions. Check `juilcal_internal.occurrence_review` for new listings whose source number also appears outside the refreshed window. Confirm a series or cross-window move with Juilliard before resolving it. The importer keeps separate identities for those shows pending review.
-
-#### Owner rollout
-
-1. Confirm 001 and 002 are installed and the SQL session owns the existing writer. Take a restorable database backup. Run the isolated checks below first. Record `EventsV2` row count and `CalendarRefresh` before applying. Choose a quiet interval between imports. No scraper credential or release build can perform this migration.
-2. Apply 003 once via the project owner's SQL console. Keep `juilcal_internal` outside exposed API schemas. A duplicate source number and start, unexpected role grants, or existing installation stops the migration. Investigate before retrying. Do not rerun 001 or 002.
-3. Run the validation query below before the next import. Expect equal row counts and zero mismatches. Check that `CalendarRefresh` remains unchanged. Verify the two read-only tables are visible through the public API after its schema cache refresh. Verify that the existing 002 reader still works. After the next scheduled run, inspect the normal local report and the private review list.
-
-```sql
-SELECT (SELECT count(*) FROM public."EventsV2") AS events,
-       (SELECT count(*) FROM public."EventOccurrences") AS occurrences,
-       (SELECT count(*) FROM public."EventAliases") AS aliases,
-       count(*) FILTER (WHERE o."publicId" IS NULL OR a."publicId" IS DISTINCT FROM o."publicId"
-                         OR e.id <> o."initialId" OR o.revision <> 0 OR e."updatedAt" <> o."updatedAt") AS mismatches
-FROM public."EventsV2" e
-LEFT JOIN public."EventOccurrences" o USING (id)
-LEFT JOIN public."EventAliases" a USING (id);
-```
-
-**Recovery.** Before commit, roll back the migration as a unit. The isolated 003 test rehearses this path. After commit, a client rollback can keep the additive registry and continue reading `EventsV2`. If publishing fails, stop the affected writer and inspect committed rows, revision history and refresh state before retrying. Rehearse any repair against a restored copy. Avoid dropping aliases, replaying the earlier migrations or calling the private writer directly, which would desynchronize published identifiers.
-
 ## Review a scrape
 
 ```sh
@@ -167,7 +135,6 @@ The PostgreSQL integration suite runs an isolated PGlite database with no produc
 npm install --prefix /tmp/juilcal-pglite-validation --no-audit --no-fund @electric-sql/pglite@0.5.8
 node tests/test_migration.mjs /tmp/juilcal-pglite-validation/node_modules/@electric-sql/pglite/dist/index.js
 node tests/test_refresh.mjs /tmp/juilcal-pglite-validation/node_modules/@electric-sql/pglite/dist/index.js
-node tests/test_occurrences.mjs /tmp/juilcal-pglite-validation/node_modules/@electric-sql/pglite/dist/index.js
 ```
 
 CI runs Python checks, a dependency vulnerability audit, and the isolated database suite. To refresh the dependency lock intentionally:
